@@ -93,6 +93,12 @@ struct SliceEvents {
   // how many times the forced snapshot serialization was skipped (superset of journal_omit)
   size_t serialize_skip = 0;
 
+  // Number of keys in the client tracking table. Filled by DbSlice::GetStats().
+  size_t tracking_keys = 0;
+
+  // Tracked keys dropped and invalidated because of tracking_table_max_keys.
+  size_t tracking_evicted_keys = 0;
+
   SliceEvents& operator+=(const SliceEvents& o);
 };
 
@@ -615,9 +621,12 @@ class DbSlice {
   }
 
   // Track keys for the client represented by the the weak reference to its connection.
-  void TrackKey(const facade::ConnectionRef& conn_ref, std::string_view key) {
-    client_tracking_map_[key].insert(conn_ref);
-  }
+  // If the tracking table exceeds its limit, drops other tracked keys and invalidates them.
+  void TrackKeys(const facade::ConnectionRef& conn_ref, const ShardArgs& keys);
+
+  // Drops tracked keys over the limit, a bounded number per call. Brings the table down after
+  // the limit is lowered, with no tracked reads on this shard.
+  void TrimTrackingTable();
 
   // Set while a CLIENT TRACKING NOLOOP client runs a command: its own changes do not notify it.
   void SetTrackingNoLoopClient(uint32_t client_id) {
@@ -844,6 +853,13 @@ class DbSlice {
   TrackingMap client_tracking_map_, pending_send_map_;
   uint32_t tracking_noloop_client_ = 0;
   util::fb2::detail::FiberInterface* tracking_noloop_fiber_ = nullptr;
+
+  // Adds `clients` to the invalidation messages of `key` in pending_send_map_.
+  void QueueInvalidation(std::string_view key, ConnectionHashSet clients);
+
+  // Drops tracked keys, other than `keep`, so that `keep` fits within the tracking limit.
+  // Queues their invalidations, the caller sends them.
+  void EvictTrackedKeys(const ShardArgs* keep);
 
   // Expired events queued by QueueExpiredKeyEvent, sent by SendQueuedExpiredKeyEvents.
   // Consecutive events of the same db share one entry.

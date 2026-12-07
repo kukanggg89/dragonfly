@@ -63,6 +63,12 @@ ABSL_FLAG(bool, journal_omit_redundant_writes, true,
           "If true, omit journal writes for keys during full sync that are yet to be reached by "
           "the serialization loop. Reduces full sync overhead");
 
+ABSL_FLAG(int64_t, tracking_table_max_keys, -1,
+          "Maximum number of keys in the client tracking table. When exceeded, tracked keys are "
+          "dropped and their clients get invalidation messages. 0 - no limit, -1 - derived from "
+          "maxmemory, so that the table takes up to ~10% of it, assuming ~200 bytes per key. "
+          "A lowered limit is reached gradually.");
+
 namespace dfly {
 
 using namespace std;
@@ -457,7 +463,7 @@ DbStats& DbStats::operator+=(const DbStats& o) {
 }
 
 SliceEvents& SliceEvents::operator+=(const SliceEvents& o) {
-  static_assert(sizeof(SliceEvents) == 120, "You should update this function with new fields");
+  static_assert(sizeof(SliceEvents) == 136, "You should update this function with new fields");
 
   ADD(hard_evictions);
   ADD(garbage_collected);
@@ -474,6 +480,8 @@ SliceEvents& SliceEvents::operator+=(const SliceEvents& o) {
   ADD(ram_misses);
   ADD(journal_omit);
   ADD(serialize_skip);
+  ADD(tracking_keys);
+  ADD(tracking_evicted_keys);
   return *this;
 }
 
@@ -543,6 +551,7 @@ void DbSlice::PrepareForSingleShotHeapDestroy() {
 auto DbSlice::GetStats() const -> Stats {
   Stats s;
   s.events = events_;
+  s.events.tracking_keys = client_tracking_map_.size();
   s.db_stats.resize(db_arr_.size());
 
   for (size_t i = 0; i < db_arr_.size(); ++i) {
@@ -2044,6 +2053,71 @@ void DbSlice::ResetEvents() {
   }
 }
 
+void DbSlice::TrackKeys(const facade::ConnectionRef& conn_ref, const ShardArgs& keys) {
+  // Make room before tracking the keys. The request's own keys are not dropped: their
+  // invalidation would make the client discard the values it is reading, though still tracked.
+  EvictTrackedKeys(&keys);
+
+  for (std::string_view key : keys)
+    client_tracking_map_[key].insert(conn_ref);
+
+  // Sends the invalidations of the dropped keys. Last, as it might preempt.
+  SendQueuedInvalidationMessagesAsync();
+}
+
+void DbSlice::TrimTrackingTable() {
+  EvictTrackedKeys(nullptr);
+  SendQueuedInvalidationMessagesAsync();
+}
+
+void DbSlice::EvictTrackedKeys(const ShardArgs* keep) {
+  int64_t max_keys = GetFlag(FLAGS_tracking_table_max_keys);
+  if (max_keys == 0)
+    return;
+
+  // By default, the table takes up to ~10% of maxmemory, with ~200 bytes per tracked key.
+  if (max_keys < 0)
+    max_keys = max_memory_limit.load(memory_order_relaxed) / 10 / 200;
+  size_t shard_max_keys = std::max<size_t>(max_keys / shard_set->size(), 1);
+
+  size_t incoming = keep ? keep->Size() : 0;
+  size_t size = client_tracking_map_.size();
+  if (size + incoming <= shard_max_keys)
+    return;
+
+  // Drop 1/32 of the limit more than needed, so that the scans from the table start are
+  // amortized. Bounded per call, so that a single read does not stall on a huge table: a lowered
+  // limit is reached over several calls.
+  constexpr size_t kMaxExtraEvictions = 128;
+  size_t count = std::min(size + incoming - shard_max_keys + shard_max_keys / 32,
+                          incoming + kMaxExtraEvictions);
+
+  absl::flat_hash_set<std::string_view> keep_set;
+  if (incoming > 1)
+    keep_set.insert(keep->begin(), keep->end());
+  auto is_kept = [&](std::string_view key) {
+    return incoming == 1 ? key == *keep->begin() : keep_set.contains(key);
+  };
+
+  // Erasing from absl::flat_hash_map does not invalidate other iterators.
+  for (auto it = client_tracking_map_.begin(); count > 0 && it != client_tracking_map_.end();) {
+    if (incoming > 0 && is_kept(it->first)) {
+      ++it;
+      continue;
+    }
+    ++events_.tracking_evicted_keys;
+    QueueInvalidation(it->first, std::move(it->second));
+    client_tracking_map_.erase(it++);
+    --count;
+  }
+}
+
+void DbSlice::QueueInvalidation(std::string_view key, ConnectionHashSet clients) {
+  auto [it, inserted] = pending_send_map_.try_emplace(key, std::move(clients));
+  if (!inserted)
+    it->second.insert(clients.begin(), clients.end());
+}
+
 void DbSlice::QueueInvalidationTrackingMessageAtomic(std::string_view key) {
   FiberAtomicGuard guard;
   auto it = client_tracking_map_.find(key);
@@ -2064,13 +2138,7 @@ void DbSlice::QueueInvalidationTrackingMessageAtomic(std::string_view key) {
       return;
   }
 
-  auto [pend_it, inserted] = pending_send_map_.emplace(key, std::move(moved_set));
-  if (!inserted) {
-    ConnectionHashSet& client_set = pend_it->second;
-    for (auto& weak_ref : moved_set) {
-      client_set.insert(weak_ref);
-    }
-  }
+  QueueInvalidation(key, std::move(moved_set));
 }
 
 void DbSlice::SendQueuedInvalidationMessagesCb(const TrackingMap& track_map,
@@ -2111,9 +2179,11 @@ void DbSlice::SendQueuedInvalidationMessagesAsync() {
   if (pending_send_map_.empty()) {
     return;
   }
-  // DispatchBrief will copy local_map
-  auto cb = [lm = std::move(pending_send_map_), this](unsigned idx, util::ProactorBase*) {
-    SendQueuedInvalidationMessagesCb(lm, idx);
+  // DispatchBrief copies the callback for every thread, so they share the map.
+  auto lm = std::make_shared<const TrackingMap>(std::move(pending_send_map_));
+  pending_send_map_ = {};
+  auto cb = [lm = std::move(lm), this](unsigned idx, util::ProactorBase*) {
+    SendQueuedInvalidationMessagesCb(*lm, idx);
   };
 
   shard_set->pool()->DispatchBrief(std::move(cb));

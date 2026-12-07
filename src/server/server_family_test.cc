@@ -633,6 +633,62 @@ TEST_F(ServerFamilyTest, ClientTrackingExpiredKey) {
   EXPECT_EQ(GetInvalidationMessage("IO0", 1).key, "BAR");
 }
 
+// Reads of missing keys must not grow the tracking table past tracking_table_max_keys.
+TEST_F(ServerFamilyTest, ClientTrackingTableMaxKeys) {
+  // By default, the limit is derived from maxmemory: ~200 bytes per key, up to 10% of it.
+  const unsigned kTableMax = 4 * shard_set->size();
+  max_memory_limit = kTableMax * 200 * 10;
+
+  Run({"HELLO", "3"});
+  Run({"CLIENT", "TRACKING", "ON"});
+
+  const unsigned kKeys = 200;
+  for (unsigned i = 0; i < kKeys; ++i)
+    Run({"GET", absl::StrCat("miss:", i)});
+
+  InfoReply info(Run({"INFO", "STATS"}).GetString());
+  const int64_t keys = info.GetInt("tracking_total_keys");
+  const int64_t evicted = info.GetInt("tracking_evicted_keys");
+  EXPECT_LE(keys, kTableMax);
+  EXPECT_EQ(keys + evicted, kKeys);
+
+  // The evicted keys are invalidated, as the client can no longer learn about their changes.
+  auto received = [&] { return pp_->at(0)->Await([&] { return InvalidationMessagesLen("IO0"); }); };
+  for (unsigned i = 0; i < 100 && received() < size_t(evicted); ++i)
+    ThisFiber::SleepFor(chrono::milliseconds(10));
+  EXPECT_EQ(received(), size_t(evicted));
+
+  // Multi-key reads make room for the whole batch, staying within the limit.
+  for (unsigned i = 0; i < kKeys; i += 3) {
+    Run({"MGET", absl::StrCat("batch:", i), absl::StrCat("batch:", i + 1),
+         absl::StrCat("batch:", i + 2)});
+    info = InfoReply(Run({"INFO", "STATS"}).GetString());
+    ASSERT_LE(info.GetInt("tracking_total_keys"), kTableMax) << i;
+  }
+
+  // A lowered limit is reached by the heartbeat, with no further tracked reads.
+  absl::FlagSaver fs;
+  EXPECT_THAT(Run({"CONFIG", "SET", "tracking_table_max_keys", "-2"}), ErrArg("ERR"));
+  Run({"CONFIG", "SET", "tracking_table_max_keys", "0"});
+  for (unsigned i = 0; i < 50; ++i)
+    Run({"GET", absl::StrCat("fixed:", i)});
+  Run({"CONFIG", "SET", "tracking_table_max_keys", absl::StrCat(shard_set->size())});
+  auto total_keys = [&] {
+    return InfoReply(Run({"INFO", "STATS"}).GetString()).GetInt("tracking_total_keys");
+  };
+  for (unsigned i = 0; i < 100 && total_keys() > int64_t(shard_set->size()); ++i)
+    ThisFiber::SleepFor(chrono::milliseconds(10));
+  EXPECT_LE(total_keys(), int64_t(shard_set->size()));
+
+  // A read does not drop its own key, though the table is full.
+  Run({"GET", "own"});
+  Run({"GET", "own"});
+  ThisFiber::SleepFor(chrono::milliseconds(50));
+  size_t len = received();
+  for (size_t i = 0; i < len; ++i)
+    EXPECT_NE(GetInvalidationMessage("IO0", i).key, "own");
+}
+
 TEST_F(ServerFamilyTest, ClientTrackingOptin) {
   Run({"HELLO", "3"});
   Run({"CLIENT", "TRACKING", "ON", "OPTIN"});

@@ -802,6 +802,9 @@ void EngineShard::Heartbeat() {
     RetireExpiredAndEvict();
   }
 
+  // Replicas serve tracked reads too, so their tables are trimmed as well.
+  db_slice.TrimTrackingTable();
+
   // Tiered offloading and repacking change values in place, so they keep the shard-wide check.
   if (tiered_storage_ && !db_slice.IsAnyBucketBlocked()) {
     tiered_storage_->Heartbeat();
